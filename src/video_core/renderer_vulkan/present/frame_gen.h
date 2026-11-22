@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/present/lsfg_chain.h"
 #include "video_core/renderer_vulkan/present/lsfg_shaders.h"
 #include "video_core/renderer_vulkan/present/optical_flow_frame_gen.h"
+#include "video_core/renderer_vulkan/present/fsr_frame_gen.h"
 #ifdef HAS_FLYHIGH
 #include "video_core/renderer_vulkan/present/flyhigh_frame_gen.h"
 #endif
@@ -71,6 +72,7 @@ private:
     std::optional<LsfgShaders> shaders;
     std::optional<LsfgChain> chain;
     std::optional<OpticalFlowFrameGen> optical_flow_chain;
+    std::optional<FsrFrameGen> fsr4_chain;
 #ifdef HAS_FLYHIGH
     std::optional<FlyHighFrameGen> flyhigh;
     bool flyhigh_failed{};
@@ -90,6 +92,10 @@ private:
     bool generated{};
     bool unavailable{};
     bool dumped{};
+    /// Cached FfxRuntime query: asking the DLL every frame costs. Nullopt until the first frame.
+    std::optional<bool> fsr4_runtime;
+    /// Set when AMD's frame generator threw for this size; optical flow takes over for the session.
+    bool fsr4_blocked{};
     std::atomic<VideoCore::FrameGenState> state{VideoCore::FrameGenState::Pending};
     std::atomic<u64> generated_frames{};
     struct {

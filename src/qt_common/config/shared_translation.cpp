@@ -327,8 +327,14 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "panel. It takes the game's depth and motion vectors from the DLSS evaluation, so it "
               "runs in The Legend of Zelda: Ocarina of Time only, docked, with DLSS as its "
               "upscaler. Other games, and scRGB HDR output, use Lichii Optical Flow Frame "
-              "Generation instead.\nVSync is off while it runs. Choosing it takes effect when a "
-              "game starts."));
+              "Generation instead.\nAMD FSR 4 Frame Generation runs on AMD's FidelityFX runtime, "
+              "whose frame generation file you download from the AMD FSR 4 panel; it takes the "
+              "same depth, vectors and camera as NVIDIA's generator, so it runs in "
+              "The Legend of Zelda: Ocarina of Time only, and falls back to Lichii Optical Flow "
+              "Frame Generation when the runtime or its generator is missing.\nVSync is off while "
+              "NVIDIA's generator runs, the others follow the VSync Mode setting. Choosing a type "
+              "takes effect when a game starts."));
+
     INSERT(Settings, frame_gen_multiplier, tr("Frame Generation Multiplier"), QString());
     INSERT(Settings, frame_gen_target_rate, tr("Target Frame Rate"), QString());
     INSERT(Settings, frame_gen_flow_scale_auto, tr("Auto Flow Scale"), QString());
@@ -727,6 +733,7 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(FrameGenType, OpticalFlow, tr("Lichii Optical Flow Frame Generation")),
              PAIR(FrameGenType, NvidiaDlssG, tr("NVIDIA DLSS Frame Generation")),
              PAIR(FrameGenType, FlyHigh, tr("FlyHigh")),
+             PAIR(FrameGenType, Fsr4, tr("AMD FSR 4 Frame Generation")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::ScalingFilter>::Index(),
                           {

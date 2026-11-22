@@ -38,7 +38,8 @@ constexpr auto ACTIVITY_LOG_INTERVAL = std::chrono::seconds(10);
 [[nodiscard]] std::string ModeText(Settings::FrameGenType active) {
     const char* type = active == Settings::FrameGenType::OpticalFlow ? "optical flow"
                        : active == Settings::FrameGenType::FlyHigh  ? "FlyHigh"
-                                                                   : "LSFG";
+                       : active == Settings::FrameGenType::Fsr4     ? "FSR4"
+                                                                    : "LSFG";
     const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
     if (target_rate != 0) {
         return fmt::format("{} up to {}x towards {} FPS", type, Settings::MAX_FRAME_GEN_MULTIPLIER,
@@ -262,10 +263,20 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     generated = false;
 
     const Settings::FrameGenType chosen = Settings::values.frame_gen_type.GetValue();
-    Settings::FrameGenType type = chosen == Settings::FrameGenType::NvidiaDlssG
-                                      ? VideoCore::ActiveFrameGenType(chosen, DlssgBlocked())
-                                      : chosen;
-    // Like DLSS-G, FlyHigh gives way to Optical Flow while it can't run here.
+    // What AMD's runtime offers is the same for the whole session; asking the dll costs.
+    if (chosen == Settings::FrameGenType::Fsr4 && !fsr4_runtime) {
+        fsr4_runtime = FsrFrameGen::IsAvailable(device);
+    }
+    Settings::FrameGenType type = VideoCore::ActiveFrameGenType(
+        chosen, DlssgBlocked(),
+        VideoCore::BlockedFsr4({
+            .program_id = Settings::GetCurrentProgramID(),
+            // A frame generator that fails part-way through the session counts as blocked, so the
+            // next rebuild goes to the built-in optical flow generator.
+            .runtime = fsr4_runtime.value_or(false) && !fsr4_blocked &&
+                       !(fsr4_chain && fsr4_chain->Failed()),
+        }));
+    // Like DLSS-G, FlyHigh gives way to optical flow while it can't run here.
     const bool flyhigh_blocked = Settings::values.frame_gen.GetValue() &&
                                  type == Settings::FrameGenType::FlyHigh &&
                                  FlyHighBlocked(frame->color_space);
@@ -285,10 +296,11 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
         } else if (nvidia_frame_gen) {
             SetState(VideoCore::FrameGenState::NvidiaFrameGen, format);
         }
-        if (chain || optical_flow_chain || HasFlyHigh()) {
+        if (chain || optical_flow_chain || fsr4_chain || HasFlyHigh()) {
             scheduler.Finish();
             chain.reset();
             optical_flow_chain.reset();
+            fsr4_chain.reset();
             ResetFlyHigh();
         }
         warm_streak = 0;
@@ -310,10 +322,13 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     peak_guest_extent.height = (std::max)(peak_guest_extent.height, guest_extent.height);
 
     const f32 flow_scale = ConfiguredFlowScale(peak_guest_extent, extent);
-    // FlyHigh has no flow scale: rebuilding it would only cost a warm-up.
-    if ((!chain && !optical_flow_chain && !HasFlyHigh()) || built_type != type ||
+    const bool use_fsr4 = type == Settings::FrameGenType::Fsr4;
+    // FlyHigh and AMD's frame generation have no flow scale: rebuilding them would only cost a
+    // warm-up.
+    if ((!chain && !optical_flow_chain && !fsr4_chain && !HasFlyHigh()) || built_type != type ||
         built_extent.width != extent.width || built_extent.height != extent.height ||
-        built_format != format || (built_flow_scale != flow_scale && !use_flyhigh) ||
+        built_format != format ||
+        (built_flow_scale != flow_scale && !use_flyhigh && !use_fsr4) ||
         FlyHighSettingsChanged()) {
         Rebuild(device, extent, format, flow_scale, type);
         if (use_flyhigh && !HasFlyHigh()) {
@@ -331,10 +346,21 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     const bool warm = plan.warm && count + 1 >= LSFG_REQUIRED_FRAMES;
     warm_streak = warm ? warm_streak + 1 : 0;
     generated = warm && warm_streak >= LSFG_RECURRENCE_FRAMES && plan.generations > 0;
-    generated_frames.fetch_add(GeneratedFrameCount(), std::memory_order_relaxed);
-    LogActivity();
 
     const bool use_optical_flow = type == Settings::FrameGenType::OpticalFlow;
+
+    if (use_fsr4 && fsr4_chain) {
+        scheduler.RequestOutsideRenderPassOperationContext();
+        // AMD's generator needs the depth, the motion vectors and the camera the Ocarina rasterizer
+        // noted for this frame; without them the frame is simply not generated.
+        if (!fsr4_chain->Process(device, scheduler, *frame->image,
+                                 static_cast<u32>(plan.generations), count)) {
+            generated = false;
+        }
+    }
+
+    generated_frames.fetch_add(GeneratedFrameCount(), std::memory_order_relaxed);
+    LogActivity();
 
     if (use_optical_flow && optical_flow_chain) {
         scheduler.RequestOutsideRenderPassOperationContext();
@@ -501,7 +527,11 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
         return;
     }
 #endif
-    if (use_optical_flow && optical_flow_chain) {
+    if (built_type == Settings::FrameGenType::Fsr4 && fsr4_chain) {
+        scheduler.RequestOutsideRenderPassOperationContext();
+        fsr4_chain->Generate(device, scheduler, *destination->image,
+                             static_cast<u32>(generation));
+    } else if (use_optical_flow && optical_flow_chain) {
         const f32 blend = static_cast<f32>(generation + 1) / static_cast<f32>(last_generations + 1);
         const f32 flow_scale = ConfiguredFlowScale(peak_guest_extent, built_extent);
 
@@ -567,12 +597,25 @@ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format,
     scheduler.Finish();
     chain.reset();
     optical_flow_chain.reset();
+    fsr4_chain.reset();
     ResetFlyHigh();
 
     built_flow_scale = flow_scale;
     built_type = type;
 
-    if (built_type == Settings::FrameGenType::OpticalFlow) {
+    if (built_type == Settings::FrameGenType::Fsr4) {
+        try {
+            fsr4_chain.emplace(device, memory_allocator, extent, format);
+        } catch (const vk::Exception& exception) {
+            LOG_WARNING(Render_Vulkan,
+                        "AMD FSR 4 frame generation can't start at {}x{} ({}): the built-in "
+                        "optical flow frame generator runs instead",
+                        extent.width, extent.height, exception.what());
+            fsr4_blocked = true;
+            built_type = Settings::FrameGenType::OpticalFlow;
+            optical_flow_chain.emplace(device, memory_allocator, extent, format);
+        }
+    } else if (built_type == Settings::FrameGenType::OpticalFlow) {
         optical_flow_chain.emplace(device, memory_allocator, extent, format);
     } else if (built_type == Settings::FrameGenType::FlyHigh) {
 #ifdef HAS_FLYHIGH
